@@ -39,6 +39,19 @@ const normalizeOrigin = (value) => value.trim().replace(/\/+$/, '').toLowerCase(
 const EFFECTIVE_ALLOWED_ORIGINS = (CORS_ORIGINS.length > 0
     ? [...DEFAULT_ALLOWED_ORIGINS, ...CORS_ORIGINS]
     : (process.env.NODE_ENV === 'production' ? DEFAULT_ALLOWED_ORIGINS : [])).map(normalizeOrigin);
+// In development the Vite dev server may pick any free port (5173 is often taken by
+// another project), so allow any localhost origin. Production stays strict.
+const isLocalhostOrigin = (value) => /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(value);
+const isOriginAllowed = (origin) => {
+    const normalized = normalizeOrigin(origin);
+    if (EFFECTIVE_ALLOWED_ORIGINS.length === 0)
+        return true;
+    if (EFFECTIVE_ALLOWED_ORIGINS.includes(normalized))
+        return true;
+    if (process.env.NODE_ENV !== 'production' && isLocalhostOrigin(normalized))
+        return true;
+    return false;
+};
 const app = (0, express_1.default)();
 app.use((0, helmet_1.default)({ crossOriginResourcePolicy: false }));
 app.use((req, res, next) => {
@@ -46,8 +59,7 @@ app.use((req, res, next) => {
     if (!origin)
         return next();
     const normalizedOrigin = normalizeOrigin(String(origin));
-    const allowed = EFFECTIVE_ALLOWED_ORIGINS.length === 0 ||
-        EFFECTIVE_ALLOWED_ORIGINS.includes(normalizedOrigin);
+    const allowed = isOriginAllowed(normalizedOrigin);
     if (!allowed)
         return next();
     res.setHeader('Access-Control-Allow-Origin', origin);
@@ -64,10 +76,7 @@ const corsOptions = {
     origin: (origin, callback) => {
         if (!origin)
             return callback(null, true);
-        if (EFFECTIVE_ALLOWED_ORIGINS.length === 0)
-            return callback(null, true);
-        const normalizedOrigin = normalizeOrigin(origin);
-        if (EFFECTIVE_ALLOWED_ORIGINS.includes(normalizedOrigin))
+        if (isOriginAllowed(origin))
             return callback(null, true);
         return callback(null, false);
     },
@@ -165,6 +174,57 @@ app.use((0, http_proxy_middleware_1.createProxyMiddleware)({
     pathFilter: '/api/billing/health',
     pathRewrite: { '^/api/billing/health': '/health' }
 }));
+app.get('/api/billing/public/custom-plan-config', async (req, res) => {
+    const billingBaseUrl = BILLING_SERVICE_URL.replace(/\/+$/, '');
+    const correlationId = req.headers['x-correlation-id'];
+    const authHeader = req.header('authorization') || req.header('Authorization');
+    try {
+        const publicHeaders = {};
+        if (correlationId && typeof correlationId === 'string') {
+            publicHeaders['x-correlation-id'] = correlationId;
+        }
+        const publicUpstream = await fetch(`${billingBaseUrl}/public/custom-plan-config`, {
+            headers: publicHeaders
+        });
+        if (publicUpstream.ok) {
+            const text = await publicUpstream.text();
+            const contentType = publicUpstream.headers.get('content-type');
+            if (contentType)
+                res.setHeader('content-type', contentType);
+            return res.status(publicUpstream.status).send(text);
+        }
+        if (publicUpstream.status !== 404) {
+            const text = await publicUpstream.text();
+            const contentType = publicUpstream.headers.get('content-type');
+            if (contentType)
+                res.setHeader('content-type', contentType);
+            return res.status(publicUpstream.status).send(text);
+        }
+        if (!authHeader) {
+            return res.json(null);
+        }
+        const legacyHeaders = {
+            Authorization: authHeader
+        };
+        if (correlationId && typeof correlationId === 'string') {
+            legacyHeaders['x-correlation-id'] = correlationId;
+        }
+        const legacyUpstream = await fetch(`${billingBaseUrl}/custom-plan-config`, {
+            headers: legacyHeaders
+        });
+        if (legacyUpstream.status === 401 || legacyUpstream.status === 403 || legacyUpstream.status === 404) {
+            return res.json(null);
+        }
+        const legacyText = await legacyUpstream.text();
+        const legacyContentType = legacyUpstream.headers.get('content-type');
+        if (legacyContentType)
+            res.setHeader('content-type', legacyContentType);
+        return res.status(legacyUpstream.status).send(legacyText);
+    }
+    catch (err) {
+        return res.status(502).json({ error: err?.message || 'Upstream error' });
+    }
+});
 app.use((0, http_proxy_middleware_1.createProxyMiddleware)({
     target: NOTIFICATIONS_SERVICE_URL,
     changeOrigin: true,
@@ -321,6 +381,20 @@ app.use((0, http_proxy_middleware_1.createProxyMiddleware)({
     changeOrigin: true,
     pathFilter: '/api/products',
     pathRewrite: { '^/api/products': '/products' },
+    on: {
+        proxyReq: (proxyReq, req, _res) => {
+            const correlationId = req.headers['x-correlation-id'];
+            if (correlationId && typeof correlationId === 'string') {
+                proxyReq.setHeader('x-correlation-id', correlationId);
+            }
+        }
+    }
+}));
+app.use((0, http_proxy_middleware_1.createProxyMiddleware)({
+    target: PRICING_SERVICE_URL,
+    changeOrigin: true,
+    pathFilter: '/api/vision',
+    pathRewrite: { '^/api/vision': '/vision' },
     on: {
         proxyReq: (proxyReq, req, _res) => {
             const correlationId = req.headers['x-correlation-id'];

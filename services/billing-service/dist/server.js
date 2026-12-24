@@ -30,6 +30,15 @@ if (!MONGO_URL)
 if (!RABBITMQ_URL)
     throw new Error('RABBITMQ_URL is required');
 const stripe = STRIPE_SECRET_KEY ? new stripe_1.default(STRIPE_SECRET_KEY, { apiVersion: '2024-06-20' }) : null;
+// Stripe now rejects legacy `type: 'express'` account creation on Managed Risk
+// platforms. Account creation needs `controller.losses.payments` (available in
+// newer API versions), so use a separate client just for that call and leave
+// subscription/checkout APIs on their existing 2024-06-20 version.
+const connectAccountStripe = STRIPE_SECRET_KEY
+    ? new stripe_1.default(STRIPE_SECRET_KEY, {
+        apiVersion: (process.env.STRIPE_CONNECT_API_VERSION || '2026-11-18.endive')
+    })
+    : null;
 const mongo = new mongodb_1.MongoClient(MONGO_URL);
 const eventBus = new event_bus_1.EventBus({
     url: RABBITMQ_URL,
@@ -809,6 +818,7 @@ app.get('/payments', authenticate, requireAdmin, async (req, res) => {
 const connectRouter = (0, connect_1.createConnectRouter)({
     mongo,
     stripe,
+    connectAccountStripe,
     authenticate,
     requireAdmin,
     frontendUrl: FRONTEND_URL,

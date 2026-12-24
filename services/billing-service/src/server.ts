@@ -37,6 +37,16 @@ if (!RABBITMQ_URL) throw new Error('RABBITMQ_URL is required');
 
 const stripe = STRIPE_SECRET_KEY ? new Stripe(STRIPE_SECRET_KEY, { apiVersion: '2024-06-20' }) : null;
 
+// Stripe now rejects legacy `type: 'express'` account creation on Managed Risk
+// platforms. Account creation needs `controller.losses.payments` (available in
+// newer API versions), so use a separate client just for that call and leave
+// subscription/checkout APIs on their existing 2024-06-20 version.
+const connectAccountStripe = STRIPE_SECRET_KEY
+  ? new Stripe(STRIPE_SECRET_KEY, {
+      apiVersion: (process.env.STRIPE_CONNECT_API_VERSION || '2026-11-18.endive') as any
+    })
+  : null;
+
 type AuthUser = { id: string; email: string; role: UserRole | string };
 type AuthRequest = Request & { user?: AuthUser };
 
@@ -978,6 +988,7 @@ app.get('/payments', authenticate, requireAdmin, async (req: AuthRequest, res: R
 const connectRouter = createConnectRouter({
   mongo,
   stripe,
+  connectAccountStripe,
   authenticate,
   requireAdmin,
   frontendUrl: FRONTEND_URL,

@@ -27,6 +27,8 @@ type AuthFn = (req: any, res: Response, next: NextFunction) => void;
 interface ConnectRouterDeps {
   mongo: MongoClient;
   stripe: Stripe | null;
+  /** Client pinned to an API version supporting controller.losses.payments. */
+  connectAccountStripe?: Stripe | null;
   authenticate: AuthFn;
   requireAdmin: AuthFn;
   frontendUrl: string;
@@ -188,7 +190,7 @@ const sumPence = (docs: any[], field: string): number =>
   docs.reduce((total, doc) => total + asPence(doc?.[field]), 0);
 
 export function createConnectRouter(deps: ConnectRouterDeps): Router {
-  const { mongo, stripe, authenticate, requireAdmin, frontendUrl, connectWebhookSecret, subscriptionWebhookSecret } = deps;
+  const { mongo, stripe, connectAccountStripe, authenticate, requireAdmin, frontendUrl, connectWebhookSecret, subscriptionWebhookSecret } = deps;
   const router = express.Router();
 
   const requireBusiness = (req: any, res: Response, next: NextFunction) => {
@@ -258,11 +260,25 @@ export function createConnectRouter(deps: ConnectRouterDeps): Router {
     if (existing) return existing;
 
     const settings = await getSettings();
-    const account: any = await client.accounts.create({
-      type: 'express',
+    const accountClient = connectAccountStripe || client;
+    const lossesCollector =
+      String(process.env.STRIPE_CONNECT_LOSS_COLLECTOR || 'stripe').toLowerCase() === 'application'
+        ? 'application'
+        : 'stripe';
+
+    // Stripe rejects the legacy `type: 'express'` field on Managed Risk
+    // platforms. Use the controller dimensions instead so the connected
+    // account matches the platform's loss-liability configuration.
+    const account: any = await accountClient.accounts.create({
       country: 'GB',
       email: ctx.email,
       business_profile: { name: ctx.businessName },
+      controller: {
+        fees: { payer: 'application' },
+        losses: { payments: lossesCollector },
+        requirement_collection: 'stripe',
+        stripe_dashboard: { type: 'express' }
+      },
       capabilities: {
         card_payments: { requested: true },
         transfers: { requested: true }

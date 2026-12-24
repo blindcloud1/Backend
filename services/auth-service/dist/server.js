@@ -1,4 +1,37 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
@@ -127,6 +160,15 @@ const handleLogin = async (req, res) => {
     const ok = await bcryptjs_1.default.compare(password, user.passwordHash);
     if (!ok)
         return res.status(401).json({ error: 'Invalid credentials' });
+    // Record the last login timestamp on the user document
+    const lastLoginAt = new Date();
+    try {
+        await users.updateOne({ _id: user._id }, { $set: { lastLoginAt } });
+        user.lastLoginAt = lastLoginAt;
+    }
+    catch (err) {
+        console.error('Failed to record lastLoginAt:', err);
+    }
     const token = jsonwebtoken_1.default.sign({ userId: String(user._id), email: user.email, role: user.role }, JWT_SECRET, { expiresIn: '60m' });
     const event = {
         id: crypto_1.default.randomUUID(),
@@ -152,16 +194,100 @@ const handleLogin = async (req, res) => {
             permissions: user.permissions,
             isActive: user.isActive,
             emailVerified: user.emailVerified,
-            createdAt: user.createdAt.toISOString()
+            createdAt: user.createdAt.toISOString(),
+            lastLoginAt: lastLoginAt.toISOString()
         },
         token
     });
 };
 app.post('/auth/login', loginValidators, handleLogin);
 app.post('/login', loginValidators, handleLogin);
-app.post('/auth/logout', (_req, res) => {
-    res.json({ status: 'OK' });
+const authenticate = (req, res, next) => {
+    const header = req.header('authorization') || req.header('Authorization') || '';
+    const match = header.match(/^Bearer\s+(.+)$/i);
+    if (!match)
+        return res.status(401).json({ error: 'Missing Authorization header' });
+    try {
+        const decoded = jsonwebtoken_1.default.verify(match[1], JWT_SECRET);
+        req.auth = { id: String(decoded.userId || ''), email: String(decoded.email || ''), role: String(decoded.role || '') };
+        next();
+    }
+    catch {
+        return res.status(401).json({ error: 'Invalid token' });
+    }
+};
+const toPublicUser = (user) => ({
+    id: String(user._id),
+    email: user.email,
+    name: user.name,
+    role: user.role,
+    businessId: user.businessId,
+    permissions: user.permissions,
+    isActive: user.isActive,
+    emailVerified: user.emailVerified,
+    createdAt: user.createdAt ? new Date(user.createdAt).toISOString() : undefined,
+    lastLoginAt: user.lastLoginAt ? new Date(user.lastLoginAt).toISOString() : undefined
 });
+/**
+ * Issues a real short-lived session token for a target user. Only platform
+ * admins may call it, and the token belongs to the impersonated user so every
+ * downstream service enforces that user's actual role/permissions.
+ */
+app.post('/auth/impersonate', authenticate, [(0, express_validator_1.body)('userId').isLength({ min: 1 }).withMessage('userId is required')], async (req, res) => {
+    const errors = (0, express_validator_1.validationResult)(req);
+    if (!errors.isEmpty())
+        return res.status(400).json({ errors: errors.array() });
+    try {
+        const users = getUsersCollection();
+        const caller = await users.findOne({ _id: req.auth.id });
+        if (!caller || String(caller.role).toLowerCase() !== 'admin') {
+            return res.status(403).json({ error: 'Only administrators can impersonate users' });
+        }
+        const target = await users.findOne({ _id: String(req.body.userId) });
+        if (!target)
+            return res.status(404).json({ error: 'User not found' });
+        if (String(target.role).toLowerCase() === 'admin') {
+            return res.status(403).json({ error: 'Cannot impersonate another administrator' });
+        }
+        if (target.isActive === false) {
+            return res.status(403).json({ error: 'This account is blocked and cannot be impersonated' });
+        }
+        const token = jsonwebtoken_1.default.sign({ userId: String(target._id), email: target.email, role: target.role }, JWT_SECRET, { expiresIn: '60m' });
+        return res.json({ user: toPublicUser(target), token });
+    }
+    catch (error) {
+        console.error('Impersonation failed:', error?.message || error);
+        return res.status(500).json({ error: 'Unable to start impersonation session' });
+    }
+});
+const handleLogout = async (req, res) => {
+    // Record the last logout timestamp using the caller's token (best effort)
+    try {
+        const header = req.header('authorization') || req.header('Authorization') || '';
+        const match = header.match(/^Bearer\s+(.+)$/i);
+        if (match) {
+            const decoded = jsonwebtoken_1.default.verify(match[1], JWT_SECRET);
+            if (decoded?.userId) {
+                const users = getUsersCollection();
+                const userId = String(decoded.userId);
+                try {
+                    const { ObjectId } = await Promise.resolve().then(() => __importStar(require('mongodb')));
+                    const filter = ObjectId.isValid(userId) ? new ObjectId(userId) : userId;
+                    await users.updateOne({ _id: filter }, { $set: { lastLogoutAt: new Date() } });
+                }
+                catch {
+                    await users.updateOne({ _id: userId }, { $set: { lastLogoutAt: new Date() } });
+                }
+            }
+        }
+    }
+    catch (err) {
+        console.error('Failed to record lastLogoutAt:', err);
+    }
+    res.json({ status: 'OK' });
+};
+app.post('/auth/logout', handleLogout);
+app.post('/logout', handleLogout);
 app.post('/auth/forgot-password', [(0, express_validator_1.body)('email').isEmail().normalizeEmail()], async (req, res) => {
     const errors = (0, express_validator_1.validationResult)(req);
     if (!errors.isEmpty())

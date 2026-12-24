@@ -367,4 +367,5 @@ export type DemoRequestDoc = DbDocBase & {
     phone?: string;
     email: string;
     createdAt: Date;
+    updatedAt?: Date;
 };

@@ -142,6 +142,69 @@ app.get('/businesses/:id', authenticate, async (req, res) => {
         return res.status(404).json({ error: 'Business not found' });
     return res.json({ ...business, createdAt: business.createdAt.toISOString(), updatedAt: business.updatedAt?.toISOString() });
 });
+// Usage statistics for a business: real counts aggregated from the database.
+// Used by the admin Business Management "Usage" modal.
+app.get('/businesses/:id/usage', authenticate, requireAdminOrBusiness, async (req, res) => {
+    const role = req.user.role.toLowerCase();
+    const currentUser = await getCurrentUser(req);
+    if (!currentUser)
+        return res.status(401).json({ error: 'User not found' });
+    const businessId = String(req.params.id || '').trim();
+    if (!businessId)
+        return res.status(400).json({ error: 'Business id is required' });
+    if (!(await canAccessBusinessOrChild(role, currentUser, businessId))) {
+        return res.status(403).json({ error: 'Insufficient permissions' });
+    }
+    const business = await businessesCollection().findOne({ _id: businessId });
+    if (!business)
+        return res.status(404).json({ error: 'Business not found' });
+    // Optional date range filter (yyyy-mm-dd, inclusive).
+    const fromRaw = String(req.query?.from || '').trim();
+    const toRaw = String(req.query?.to || '').trim();
+    const fromDate = fromRaw ? new Date(fromRaw + 'T00:00:00.000') : null;
+    const toDate = toRaw ? new Date(toRaw + 'T23:59:59.999') : null;
+    const dateFilter = {};
+    if (fromDate && !isNaN(fromDate.getTime()))
+        dateFilter.$gte = fromDate;
+    if (toDate && !isNaN(toDate.getTime()))
+        dateFilter.$lte = toDate;
+    const hasDateFilter = Object.keys(dateFilter).length > 0;
+    const jobDateQuery = hasDateFilter ? { createdAt: dateFilter } : {};
+    const emailDateQuery = hasDateFilter ? { createdAt: dateFilter } : {};
+    const db = mongo.db('blindscloud');
+    const productsCount = db.collection('products').countDocuments({ businessId });
+    const usersCount = db.collection('users').countDocuments({ businessId });
+    const employeesCount = db.collection('users').countDocuments({ businessId, role: 'employee' });
+    const subBusinessesCount = db.collection('businesses').countDocuments({ parentBusinessId: businessId });
+    const installationsCount = db.collection('jobs').countDocuments({ businessId, jobType: 'installation', ...jobDateQuery });
+    const measurementJobsCount = db.collection('jobs').countDocuments({ businessId, jobType: 'measurement', ...jobDateQuery });
+    const otherJobsCount = db.collection('jobs').countDocuments({ businessId, jobType: 'other', ...jobDateQuery });
+    const emailsSentCount = db.collection('email_logs').countDocuments({ businessId, ...emailDateQuery });
+    const [products, users, employees, subBusinesses, installations, measurementJobs, otherJobs, emailsSent] = await Promise.all([
+        productsCount,
+        usersCount,
+        employeesCount,
+        subBusinessesCount,
+        installationsCount,
+        measurementJobsCount,
+        otherJobsCount,
+        emailsSentCount
+    ]);
+    return res.json({
+        businessId,
+        businessName: business.name,
+        products,
+        users,
+        employees,
+        subBusinesses,
+        installations,
+        measurementJobs,
+        otherJobs,
+        totalJobs: installations + measurementJobs + otherJobs,
+        emailsSent,
+        generatedAt: new Date().toISOString()
+    });
+});
 app.post('/businesses', authenticate, requireAdminOrBusiness, [(0, express_validator_1.body)('name').isLength({ min: 1 }), (0, express_validator_1.body)('address').optional().isString(), (0, express_validator_1.body)('email').optional().isEmail().normalizeEmail()], async (req, res) => {
     const errors = (0, express_validator_1.validationResult)(req);
     if (!errors.isEmpty())
