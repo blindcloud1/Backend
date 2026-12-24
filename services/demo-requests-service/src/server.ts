@@ -1,7 +1,7 @@
 import dotenv from 'dotenv';
 import express, { Request, Response, NextFunction } from 'express';
 import helmet from 'helmet';
-import { body, validationResult } from 'express-validator';
+import { body, param, validationResult } from 'express-validator';
 import jwt from 'jsonwebtoken';
 import { MongoClient } from 'mongodb';
 import crypto from 'crypto';
@@ -62,7 +62,11 @@ const isCompanyType = (value: any): value is CompanyType => {
   return ['windows', 'blinds', 'carpets'].includes(String(value));
 };
 
-const toResponse = (d: DemoRequestDoc) => ({ ...d, createdAt: d.createdAt.toISOString() });
+const toResponse = (d: DemoRequestDoc) => ({
+  ...d,
+  createdAt: d.createdAt.toISOString(),
+  updatedAt: d.updatedAt ? new Date(d.updatedAt).toISOString() : undefined
+});
 
 const app = express();
 app.use(express.json({ limit: '1mb' }));
@@ -128,6 +132,92 @@ app.get('/demo-requests', authenticate, requireAdmin, async (_req: AuthRequest, 
   const docs = await demoRequestsCollection().find({}).sort({ createdAt: -1 }).limit(500).toArray();
   res.json(docs.map(toResponse));
 });
+
+const demoRequestValidators = [
+  body('name').isLength({ min: 1 }).withMessage('Name is required'),
+  body('email').isEmail().normalizeEmail().withMessage('A valid email is required'),
+  body('companyName').optional({ nullable: true }).isString(),
+  body('phone').optional({ nullable: true }).isString(),
+  body('businessSize').optional({ nullable: true }).isString(),
+  body('companyType').optional({ nullable: true }).isString()
+];
+
+app.put(
+  '/demo-requests/:id',
+  authenticate,
+  requireAdmin,
+  [param('id').isLength({ min: 1 }), ...demoRequestValidators],
+  async (req: AuthRequest, res: Response) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+    const payload = req.body as Partial<DemoRequestDoc>;
+    if (payload.businessSize && !isBusinessSize(payload.businessSize)) {
+      return res.status(400).json({ error: 'Invalid businessSize' });
+    }
+    if (payload.companyType && !isCompanyType(payload.companyType)) {
+      return res.status(400).json({ error: 'Invalid companyType' });
+    }
+
+    const trimmed = (value: unknown) => (typeof value === 'string' ? value.trim() : '');
+    const updates: Record<string, unknown> = {
+      name: trimmed(payload.name),
+      email: trimmed(payload.email).toLowerCase(),
+      companyName: trimmed(payload.companyName) || null,
+      phone: trimmed(payload.phone) || null,
+      businessSize: payload.businessSize || null,
+      companyType: payload.companyType || null,
+      updatedAt: new Date()
+    };
+
+    const result = await demoRequestsCollection().updateOne(
+      { _id: req.params.id } as any,
+      { $set: updates } as any
+    );
+    if (result.matchedCount === 0) return res.status(404).json({ error: 'Demo request not found' });
+
+    const updated = await demoRequestsCollection().findOne({ _id: req.params.id } as any);
+    if (!updated) return res.status(404).json({ error: 'Demo request not found' });
+
+    const event: CloudEvent<{ demoRequestId: string; email: string }> = {
+      id: crypto.randomUUID(),
+      type: 'demoRequests.updated',
+      version: 1,
+      source: 'demo-requests-service',
+      occurredAt: new Date().toISOString(),
+      payload: { demoRequestId: String(updated._id), email: updated.email }
+    };
+    await eventBus.publish('demoRequests.updated', event);
+
+    return res.json(toResponse(updated));
+  }
+);
+
+app.delete(
+  '/demo-requests/:id',
+  authenticate,
+  requireAdmin,
+  [param('id').isLength({ min: 1 })],
+  async (req: AuthRequest, res: Response) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+    const result = await demoRequestsCollection().deleteOne({ _id: req.params.id } as any);
+    if (result.deletedCount === 0) return res.status(404).json({ error: 'Demo request not found' });
+
+    const event: CloudEvent<{ demoRequestId: string }> = {
+      id: crypto.randomUUID(),
+      type: 'demoRequests.deleted',
+      version: 1,
+      source: 'demo-requests-service',
+      occurredAt: new Date().toISOString(),
+      payload: { demoRequestId: req.params.id }
+    };
+    await eventBus.publish('demoRequests.deleted', event);
+
+    return res.json({ deleted: true, id: req.params.id });
+  }
+);
 
 app.listen(PORT, '0.0.0.0', async () => {
   await mongo.connect();

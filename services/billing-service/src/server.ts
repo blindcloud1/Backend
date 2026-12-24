@@ -690,12 +690,34 @@ app.post('/stripe/webhook', async (req: any, res: Response) => {
     return res.status(400).send(`Webhook Error: ${err?.message || String(err)}`);
   }
 
-  if (event.type !== 'checkout.session.completed') {
+  if (event.type === 'checkout.session.completed') {
+    const session = event.data.object as Stripe.Checkout.Session;
+    const result = await processCheckoutSessionCompleted(session, req);
+    // Job-payment checkout sessions have no subscription planId, so the subscription
+    // handler returns "ignored". Route those to the Connect handler without affecting
+    // existing subscription processing.
+    if (result === 'ignored' && processConnectEvent) {
+      try {
+        await processConnectEvent(event);
+      } catch (error: any) {
+        console.error('[stripe/webhook] connect fallback failed', error?.message || error);
+        return res.status(500).send('Webhook handler failed');
+      }
+    }
     return res.json({ received: true });
   }
 
-  const session = event.data.object as Stripe.Checkout.Session;
-  await processCheckoutSessionCompleted(session, req);
+  // Platform-side Connect events (destination charges/refunds/disputes) can arrive
+  // on this endpoint too. Forward only known Connect event types.
+  if (processConnectEvent && ['charge.refunded', 'charge.dispute.created', 'charge.dispute.closed'].includes(event.type)) {
+    try {
+      await processConnectEvent(event);
+    } catch (error: any) {
+      console.error('[stripe/webhook] connect event failed', event.type, error?.message || error);
+      return res.status(500).send('Webhook handler failed');
+    }
+  }
+
   return res.json({ received: true });
 });
 
@@ -953,7 +975,7 @@ app.get('/payments', authenticate, requireAdmin, async (req: AuthRequest, res: R
 });
 
 // Stripe Connect job-payment ledger. Separate from subscription billing above.
-app.use('/connect', createConnectRouter({
+const connectRouter = createConnectRouter({
   mongo,
   stripe,
   authenticate,
@@ -961,7 +983,9 @@ app.use('/connect', createConnectRouter({
   frontendUrl: FRONTEND_URL,
   connectWebhookSecret: STRIPE_CONNECT_WEBHOOK_SECRET,
   subscriptionWebhookSecret: STRIPE_WEBHOOK_SECRET
-}));
+});
+const processConnectEvent = (connectRouter as any).processConnectEvent as ((event: Stripe.Event) => Promise<void>) | undefined;
+app.use('/connect', connectRouter);
 
 app.post(
   '/payments',

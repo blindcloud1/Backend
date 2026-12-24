@@ -951,6 +951,37 @@ export function createConnectRouter(deps: ConnectRouterDeps): Router {
     return res.json(await syncLedger());
   }));
 
+  const processConnectEvent = async (event: Stripe.Event) => {
+    switch (event.type) {
+      case 'checkout.session.completed':
+        await handleCheckoutCompleted(event.data.object as any);
+        break;
+      case 'checkout.session.expired':
+        await handleCheckoutExpired(event.data.object as any);
+        break;
+      case 'charge.refunded':
+        await handleChargeRefunded(event.data.object as any);
+        break;
+      case 'account.updated':
+        await handleAccountUpdated(event);
+        break;
+      case 'payout.created':
+      case 'payout.updated':
+      case 'payout.paid':
+      case 'payout.failed':
+        await handlePayoutEvent(event);
+        break;
+      case 'charge.dispute.created':
+      case 'charge.dispute.closed':
+        await handleDisputeEvent(event);
+        break;
+      default:
+        break;
+    }
+  };
+
+  (router as any).processConnectEvent = processConnectEvent;
+
   router.post('/webhook', async (req: any, res: Response) => {
     const secret = connectWebhookSecret || subscriptionWebhookSecret;
     if (!stripe || !secret) {
@@ -968,32 +999,7 @@ export function createConnectRouter(deps: ConnectRouterDeps): Router {
     }
 
     try {
-      switch (event.type) {
-        case 'checkout.session.completed':
-          await handleCheckoutCompleted(event.data.object as any);
-          break;
-        case 'checkout.session.expired':
-          await handleCheckoutExpired(event.data.object as any);
-          break;
-        case 'charge.refunded':
-          await handleChargeRefunded(event.data.object as any);
-          break;
-        case 'account.updated':
-          await handleAccountUpdated(event);
-          break;
-        case 'payout.created':
-        case 'payout.updated':
-        case 'payout.paid':
-        case 'payout.failed':
-          await handlePayoutEvent(event);
-          break;
-        case 'charge.dispute.created':
-        case 'charge.dispute.closed':
-          await handleDisputeEvent(event);
-          break;
-        default:
-          break;
-      }
+      await processConnectEvent(event);
       return res.json({ received: true });
     } catch (error: any) {
       console.error('[connect] webhook handler failed', event.type, error?.message || error);

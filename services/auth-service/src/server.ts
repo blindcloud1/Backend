@@ -187,6 +187,75 @@ const handleLogin = async (req: Request, res: Response) => {
 app.post('/auth/login', loginValidators, handleLogin);
 app.post('/login', loginValidators, handleLogin);
 
+const authenticate = (req: any, res: Response, next: () => void) => {
+  const header = req.header('authorization') || req.header('Authorization') || '';
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  if (!match) return res.status(401).json({ error: 'Missing Authorization header' } as any);
+  try {
+    const decoded = jwt.verify(match[1], JWT_SECRET) as any;
+    req.auth = { id: String(decoded.userId || ''), email: String(decoded.email || ''), role: String(decoded.role || '') };
+    next();
+  } catch {
+    return res.status(401).json({ error: 'Invalid token' } as any);
+  }
+};
+
+const toPublicUser = (user: UserDoc) => ({
+  id: String(user._id),
+  email: user.email,
+  name: user.name,
+  role: user.role,
+  businessId: user.businessId,
+  permissions: user.permissions,
+  isActive: user.isActive,
+  emailVerified: user.emailVerified,
+  createdAt: user.createdAt ? new Date(user.createdAt).toISOString() : undefined,
+  lastLoginAt: (user as any).lastLoginAt ? new Date((user as any).lastLoginAt).toISOString() : undefined
+});
+
+/**
+ * Issues a real short-lived session token for a target user. Only platform
+ * admins may call it, and the token belongs to the impersonated user so every
+ * downstream service enforces that user's actual role/permissions.
+ */
+app.post(
+  '/auth/impersonate',
+  authenticate,
+  [body('userId').isLength({ min: 1 }).withMessage('userId is required')],
+  async (req: any, res: Response) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+    try {
+      const users = getUsersCollection();
+      const caller = await users.findOne({ _id: req.auth.id } as any);
+      if (!caller || String(caller.role).toLowerCase() !== 'admin') {
+        return res.status(403).json({ error: 'Only administrators can impersonate users' });
+      }
+
+      const target = await users.findOne({ _id: String(req.body.userId) } as any);
+      if (!target) return res.status(404).json({ error: 'User not found' });
+      if (String(target.role).toLowerCase() === 'admin') {
+        return res.status(403).json({ error: 'Cannot impersonate another administrator' });
+      }
+      if (target.isActive === false) {
+        return res.status(403).json({ error: 'This account is blocked and cannot be impersonated' });
+      }
+
+      const token = jwt.sign(
+        { userId: String(target._id), email: target.email, role: target.role },
+        JWT_SECRET,
+        { expiresIn: '60m' }
+      );
+
+      return res.json({ user: toPublicUser(target), token });
+    } catch (error: any) {
+      console.error('Impersonation failed:', error?.message || error);
+      return res.status(500).json({ error: 'Unable to start impersonation session' });
+    }
+  }
+);
+
 const handleLogout = async (req: Request, res: Response) => {
   // Record the last logout timestamp using the caller's token (best effort)
   try {
